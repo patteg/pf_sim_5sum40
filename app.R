@@ -2,7 +2,7 @@ library(shiny)
 library(ggplot2)
 
 ui <- fluidPage(
-  titlePanel("Active Share Simulations (20 Stocks, Sum = 100%)"),
+  titlePanel("UCITS Compliant Portfolio Simulation (20 Stocks, Sum = 100%)"),
   sidebarLayout(
     sidebarPanel(
       h4("Adjust Stock Weights"),
@@ -44,6 +44,7 @@ server <- function(input, output, session) {
 
   # ---- Render the correct weight slider dynamically
   output$weight_slider <- renderUI({
+    req(input$active_stock)
     sliderInput(
       "active_weight",
       "Selected Stock Weight (%)",
@@ -56,6 +57,7 @@ server <- function(input, output, session) {
 
   # ---- Update weights on slider change
   observeEvent(input$active_weight, {
+    req(input$active_weight, input$active_stock)
     df <- weights_df()
     active <- input$active_stock
     new_val <- input$active_weight
@@ -74,46 +76,128 @@ server <- function(input, output, session) {
     df$Weight[df$Stock == active] <- round(new_val, 2)
     df$Weight[df$Stock != active] <- round(new_others, 2)
     weights_df(df)
-  })
+  }, ignoreInit = TRUE)
 
   # ---- Simulate a compliant portfolio
   observeEvent(input$simulate_btn, {
     simulate_compliant_weights <- function(
       n = 20,
       max_sum_over_5 = 35,
-      max_per_over5 = 10
+      max_per_stock = 10
     ) {
-      repeat {
-        k <- sample(3:5, 1)
-        over_raw <- runif(k, min = 5.01, max = max_per_over5)
-        over_weights <- over_raw /
-          sum(over_raw) *
-          runif(1, min = 30, max = max_sum_over_5)
-        over_weights <- round(over_weights, 2)
-        total_over <- sum(over_weights)
-        if (total_over > max_sum_over_5) {
-          next
-        }
+      # Absolutely foolproof approach: manually assign each weight
 
-        under_k <- n - k
-        remaining <- 100 - total_over
-        under_raw <- runif(under_k, min = 0.1, max = 5)
-        under_weights <- under_raw / sum(under_raw) * remaining
-        under_weights <- round(under_weights, 2)
-        if (any(under_weights > 5)) {
-          next
-        }
+      # Step 1: Create exactly 3 weights over 5%, each between 6-9.5%
+      weight1 <- runif(1, min = 6, max = 9.5)
+      weight2 <- runif(1, min = 6, max = 9.5)
+      weight3 <- runif(1, min = 6, max = 9.5)
 
-        full_weights <- c(over_weights, under_weights)
-        full_weights <- sample(full_weights)
-        if (length(full_weights) == n && abs(sum(full_weights) - 100) < 0.01) {
-          return(full_weights)
-        }
+      # Step 2: Scale these 3 weights so their sum is between 20-28%
+      target_over_sum <- runif(1, min = 20, max = 28)
+      scale_factor <- target_over_sum / (weight1 + weight2 + weight3)
+
+      over_weight1 <- min(weight1 * scale_factor, 10)
+      over_weight2 <- min(weight2 * scale_factor, 10)
+      over_weight3 <- min(weight3 * scale_factor, 10)
+
+      # Step 3: Calculate remaining for the other 17 stocks
+      remaining_total <- 100 - (over_weight1 + over_weight2 + over_weight3)
+
+      # Step 4: Create 17 weights, each exactly between 2-4.9% (never over 5%)
+      under_weights <- runif(17, min = 2, max = 4.9)
+
+      # Step 5: Scale the 17 weights to sum to remaining_total
+      under_scale_factor <- remaining_total / sum(under_weights)
+      under_weights <- under_weights * under_scale_factor
+
+      # Step 6: CRITICAL - cap any under_weight that exceeds 4.9%
+      under_weights[under_weights > 4.9] <- 4.9
+
+      # Step 7: Re-adjust to maintain exact 100% total
+      current_under_sum <- sum(under_weights)
+      adjustment_needed <- remaining_total - current_under_sum
+
+      # Distribute any adjustment across the under_weights
+      if (abs(adjustment_needed) > 0.01) {
+        # Add small adjustments to each under_weight
+        under_weights <- under_weights + (adjustment_needed / 17)
+        # Cap again if needed
+        under_weights[under_weights > 4.9] <- 4.9
+        under_weights[under_weights < 0.1] <- 0.1
       }
+
+      # Step 8: Final assembly - NO NORMALIZATION to avoid pushing weights over 5%
+      all_weights <- c(over_weight1, over_weight2, over_weight3, under_weights)
+      all_weights <- sample(all_weights)  # randomize order
+
+      # Step 9: Manual adjustment to ensure exactly 100% without breaking constraints
+      current_sum <- sum(all_weights)
+      if (abs(current_sum - 100) > 0.01) {
+        adjustment_needed <- 100 - current_sum
+        over_indices <- which(all_weights > 5)
+        under_indices <- which(all_weights <= 5)
+
+        if (adjustment_needed > 0) {
+          # Need to add weight - distribute across under-5% stocks first
+          for (i in under_indices) {
+            if (adjustment_needed <= 0.01) break
+            max_add <- min(5 - all_weights[i], adjustment_needed)
+            all_weights[i] <- all_weights[i] + max_add
+            adjustment_needed <- adjustment_needed - max_add
+          }
+          # If still need to add, distribute to over-5% stocks but cap at 10%
+          if (adjustment_needed > 0.01 && length(over_indices) > 0) {
+            adjustment_per_over <- adjustment_needed / length(over_indices)
+            for (i in over_indices) {
+              max_add <- min(10 - all_weights[i], adjustment_per_over)
+              all_weights[i] <- all_weights[i] + max_add
+            }
+          }
+        } else {
+          # Need to subtract weight - distribute across over-5% stocks first
+          adjustment_needed <- abs(adjustment_needed)
+          for (i in over_indices) {
+            if (adjustment_needed <= 0.01) break
+            max_sub <- min(all_weights[i] - 5.1, adjustment_needed)
+            all_weights[i] <- all_weights[i] - max_sub
+            adjustment_needed <- adjustment_needed - max_sub
+          }
+        }
+
+        # Final cap to ensure no weight exceeds 10%
+        all_weights[all_weights > 10] <- 10
+      }
+
+      # Final validation and reporting
+      actual_sum_over_5 <- sum(all_weights[all_weights > 5])
+      max_weight <- max(all_weights)
+      total_sum <- sum(all_weights)
+
+      cat("Generated portfolio: Stocks > 5% =", sum(all_weights > 5),
+          ", Sum > 5% =", round(actual_sum_over_5, 2),
+          ", Max weight =", round(max_weight, 2),
+          ", Total =", round(total_sum, 2), "%\n")
+
+      # Ensure all constraints are met
+      if (max_weight > 10.01) {
+        cat("WARNING: Max weight exceeds 10%:", round(max_weight, 2), "%\n")
+      }
+      if (actual_sum_over_5 > 40) {
+        cat("WARNING: Sum > 5% exceeds compliance threshold of 40%:", round(actual_sum_over_5, 2), "%\n")
+      }
+
+      return(round(all_weights, 2))
     }
 
-    new_weights <- simulate_compliant_weights()
-    weights_df(data.frame(Stock = stock_names, Weight = round(new_weights, 2)))
+    tryCatch({
+      new_weights <- simulate_compliant_weights()
+      weights_df(data.frame(Stock = stock_names, Weight = round(new_weights, 2)))
+      cat("Portfolio simulation completed successfully\n")
+    }, error = function(e) {
+      cat("Error in portfolio simulation:", e$message, "\n")
+      # Fallback portfolio
+      weights_df(data.frame(Stock = stock_names, Weight = rep(5, 20)))
+    })
   })
 
   # ---- Outputs
@@ -140,15 +224,33 @@ server <- function(input, output, session) {
   })
 
   output$compliance_msg <- renderText({
-    sum_over <- sum(weights_df()$Weight[weights_df()$Weight > 5])
-    if (sum_over > 40) {
+    df <- weights_df()
+    sum_over <- sum(df$Weight[df$Weight > 5])
+    max_weight <- max(df$Weight)
+
+    # Check both compliance conditions
+    sum_violation <- sum_over > 40
+    weight_violation <- max_weight > 10
+
+    if (sum_violation && weight_violation) {
       paste0(
-        "⚠️ Compliance Rule Triggered: ",
-        round(sum_over, 2),
-        "% (must not exceed 40%)"
+        "⚠️ Multiple Compliance Violations: Sum > 5% = ",
+        round(sum_over, 2), "% (max 40%) AND Max weight = ",
+        round(max_weight, 2), "% (max 10%)"
+      )
+    } else if (sum_violation) {
+      paste0(
+        "⚠️ Compliance Violation: Sum > 5% = ",
+        round(sum_over, 2), "% (must not exceed 40%)"
+      )
+    } else if (weight_violation) {
+      paste0(
+        "⚠️ Compliance Violation: Max weight = ",
+        round(max_weight, 2), "% (must not exceed 10%)"
       )
     } else {
-      paste0("✅ Portfolio is in compliance. Sum = ", round(sum_over, 2), "%")
+      paste0("✅ Portfolio is in compliance. Sum > 5% = ", round(sum_over, 2),
+             "%, Max weight = ", round(max_weight, 2), "%")
     }
   })
 
